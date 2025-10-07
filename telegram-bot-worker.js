@@ -5,38 +5,97 @@ const BOT_TOKEN = "YOUR_TELEGRAM_BOT_TOKEN";
 const PROXY_WORKER_URL = "https://your-proxy-worker-url.workers.dev";
 
 const TELEGRAM_API_URL = `https://api.telegram.org/bot${BOT_TOKEN}`;
-const TELEGRAM_MESSAGE_LIMIT = 4096;
+// Sumber data untuk daftar negara dan proxy
+const KV_PRX_URL = "https://raw.githubusercontent.com/FoolVPN-ID/Nautica/main/kvProxyList.json";
+const PRX_BANK_URL = "https://raw.githubusercontent.com/FoolVPN-ID/Nautica/main/proxyList.txt";
+
+/**
+ * Helper function untuk mendapatkan emoji bendera dari kode ISO negara.
+ */
+function getFlagEmoji(isoCode) {
+  if (!isoCode || isoCode.length !== 2) return '🏳️';
+  const codePoints = isoCode.toUpperCase().split("").map(char => 127397 + char.charCodeAt(0));
+  return String.fromCodePoint(...codePoints);
+}
+
+/**
+ * Mengambil daftar negara yang tersedia dari sumber data.
+ */
+async function getAvailableCountries() {
+    try {
+        const response = await fetch(KV_PRX_URL);
+        if (response.ok) return Object.keys(await response.json()).sort();
+    } catch (error) { console.error("Error fetching country list:", error); }
+    return [];
+}
+
+/**
+ * Mengambil daftar ISP unik untuk negara tertentu.
+ */
+async function getIspsForCountry(countryCode) {
+    try {
+        const response = await fetch(PRX_BANK_URL);
+        if (response.ok) {
+            const lines = (await response.text()).split('\n').filter(Boolean);
+            const isps = new Set(lines.map(line => line.split(','))
+                .filter(parts => parts.length >= 4 && parts[2] === countryCode)
+                .map(parts => parts[3]));
+            return Array.from(isps).sort();
+        }
+    } catch (error) { console.error(`Error fetching ISP list for ${countryCode}:`, error); }
+    return [];
+}
+
+/**
+ * Menghasilkan satu link akun berdasarkan pilihan pengguna.
+ */
+async function generateAccountLink(country, isp, protocol, security) {
+    // Backend menggunakan 'vmess', jadi kita petakan 'vless' ke 'vmess'
+    const apiProtocol = protocol === 'vless' ? 'vmess' : 'trojan';
+    const apiPort = security === 'tls' ? '443' : '80';
+    const readableIsp = isp.replace(/_/g, ' ');
+
+    const apiUrl = `${PROXY_WORKER_URL}/api/v1/sub?cc=${country}&vpn=${apiProtocol}&port=${apiPort}&limit=250`;
+
+    try {
+        const response = await fetch(apiUrl);
+        if (!response.ok) return { error: `API Error: ${response.status}` };
+
+        const results = (await response.text()).split('\n');
+        for (const link of results) {
+            // Mencari ISP di dalam nama (hash) dari link
+            if (link.includes(encodeURIComponent(readableIsp))) {
+                return { data: link };
+            }
+        }
+        return { error: `Tidak ada server aktif yang ditemukan untuk ${readableIsp} di negara ${country}\\. Silakan coba ISP atau negara lain\\.` };
+    } catch (e) {
+        return { error: `Gagal menghubungi server backend\\. ${e.message}` };
+    }
+}
+
 
 /**
  * Mengatur webhook untuk bot Telegram secara dinamis.
  */
 async function setWebhook(request) {
   const workerUrl = new URL(request.url);
-  // URL webhook harus lengkap, termasuk token untuk keamanan sederhana
   const webhookUrl = `https://${workerUrl.hostname}/${BOT_TOKEN}`;
   const setWebhookUrl = `${TELEGRAM_API_URL}/setWebhook?url=${webhookUrl}`;
-
   const response = await fetch(setWebhookUrl);
   const responseData = await response.json();
 
-  if (responseData.ok) {
-    return new Response(`Webhook successfully set to ${webhookUrl}`, { status: 200 });
-  } else {
-    return new Response(`Failed to set webhook: ${responseData.description}`, { status: 500 });
-  }
+  if (responseData.ok) return new Response(`Webhook successfully set to ${webhookUrl}`, { status: 200 });
+  return new Response(`Failed to set webhook: ${responseData.description}`, { status: 500 });
 }
 
 /**
- * Mengirim pesan ke chat Telegram.
- * Note: MarkdownV2 requires escaping special characters in regular text.
+ * Mengirim atau mengedit pesan di Telegram dengan opsi, termasuk inline keyboard.
  */
-async function sendMessage(chatId, text, parseMode = 'MarkdownV2') {
-  const url = `${TELEGRAM_API_URL}/sendMessage`;
-  const payload = {
-    chat_id: chatId,
-    text: text,
-    parse_mode: parseMode,
-  };
+async function sendOrEditMessage(chatId, text, options = {}, messageId = null) {
+  const url = `${TELEGRAM_API_URL}/${messageId ? 'editMessageText' : 'sendMessage'}`;
+  const payload = { chat_id: chatId, text: text, parse_mode: 'MarkdownV2', ...options };
+  if (messageId) payload.message_id = messageId;
 
   return fetch(url, {
     method: 'POST',
@@ -46,101 +105,91 @@ async function sendMessage(chatId, text, parseMode = 'MarkdownV2') {
 }
 
 /**
- * Mengirim dokumen ke chat Telegram dengan nama file yang sesuai.
+ * Menjawab callback query (misalnya, untuk menghilangkan loading di tombol).
  */
-async function sendDocument(chatId, textContent, caption = "", format = "raw") {
-    const url = `${TELEGRAM_API_URL}/sendDocument`;
-
-    let filename = "subscription.txt";
-    // Menggunakan .yaml untuk format clash dan turunannya.
-    if (format === 'clash' || format === 'sfa' || format === 'bfr') {
-        filename = "subscription.yaml";
-    }
-
-    const formData = new FormData();
-    formData.append('chat_id', chatId);
-    formData.append('document', new Blob([textContent], { type: 'text/plain' }), filename);
-    if (caption) {
-        formData.append('caption', caption);
-    }
-
+async function answerCallbackQuery(callbackQueryId, text = "") {
+    const url = `${TELEGRAM_API_URL}/answerCallbackQuery`;
     return fetch(url, {
         method: 'POST',
-        body: formData, // FormData akan mengatur Content-Type secara otomatis
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ callback_query_id: callbackQueryId, text: text }),
     });
 }
 
 /**
- * Menghasilkan link subscription dengan memanggil proxy worker.
+ * Membuat keyboard inline dari daftar tombol yang sudah dibuat.
  */
-async function generateSubscriptionLink(query) {
-    if (!PROXY_WORKER_URL || PROXY_WORKER_URL.includes("your-proxy-worker-url")) {
-        return { error: "Error: `PROXY_WORKER_URL` belum diatur\\. Silakan hubungi admin bot\\." };
-    }
-
-    const apiUrl = `${PROXY_WORKER_URL}/api/v1/sub?${query}`;
-
-    try {
-        const response = await fetch(apiUrl);
-        const responseText = await response.text();
-
-        if (response.ok) {
-            return { data: responseText };
-        } else {
-            return { error: `Gagal menghasilkan link subscription\\. Status: ${response.status}\\. Pesan: ${responseText}` };
+function createInlineKeyboard(buttons, itemsPerRow = 3) {
+    const keyboard = [];
+    let row = [];
+    for (const button of buttons) {
+        row.push(button);
+        if (row.length === itemsPerRow) {
+            keyboard.push(row);
+            row = [];
         }
-    } catch (error) {
-        return { error: `Terjadi kesalahan saat menghubungi proxy worker: ${error.message}` };
     }
+    if (row.length > 0) keyboard.push(row);
+    // Tombol kembali ke awal selalu ada kecuali di halaman pertama
+    if (buttons.length > 0 && buttons[0].callback_data !== 'start') {
+         keyboard.push([{ text: '« Kembali ke Awal', callback_data: 'start' }]);
+    }
+    return { reply_markup: { inline_keyboard: keyboard } };
 }
 
+
 /**
- * Menangani update yang masuk dari webhook Telegram.
+ * Menangani semua update dari Telegram.
  */
 async function handleUpdate(request) {
-  try {
-    const update = await request.json();
+  const update = await request.json();
+  const message = update.message || update.callback_query?.message;
+  const callbackQuery = update.callback_query;
 
-    if (update.message) {
-      const message = update.message;
-      const chatId = message.chat.id;
-      const text = message.text;
+  if (!message) return new Response("OK", { status: 200 });
 
-      if (text) {
-        if (text === '/start') {
-          const welcomeMessage = `Selamat datang di Bot Nautica\\! 🚀\n\n- Gunakan \`/sub\` untuk mendapatkan link subscription default\\.\n- Gunakan \`/sub cc=ID,SG limit=5\` untuk kustomisasi\\.\n- Gunakan \`/help\` untuk bantuan lebih lanjut\\.`;
-          await sendMessage(chatId, welcomeMessage);
+  const chatId = message.chat.id;
+  const messageId = callbackQuery ? message.message_id : null;
+  const data = callbackQuery?.data || (message.text === '/start' ? 'start' : '');
 
-        } else if (text === '/help') {
-          const helpMessage = `Berikut adalah perintah yang tersedia:\n\n\`/start\` \\- Memulai bot\n\`/help\` \\- Menampilkan pesan bantuan ini\n\n\`/sub [parameter]\` \\- Menghasilkan link subscription\\.\n*Contoh parameter:*\n  \\- \`cc=ID,SG\` \\(Filter berdasarkan negara\\)\n  \\- \`limit=10\` \\(Jumlah maksimal link\\)\n  \\- \`format=clash\` \\(Format output: raw, v2ray, clash\\)\n\n*Contoh penggunaan:*\n\`/sub cc=ID limit=5 format=clash\``;
-          await sendMessage(chatId, helpMessage);
+  if (callbackQuery) await answerCallbackQuery(callbackQuery.id);
 
-        } else if (text.startsWith('/sub')) {
-          const query = text.replace('/sub', '').trim();
-          const formatMatch = query.match(/format=([^&\s]+)/);
-          const format = formatMatch ? formatMatch[1] : 'raw';
+  const [prefix, ...params] = data.split(':');
 
-          await sendMessage(chatId, "Sedang memproses permintaan Anda, mohon tunggu sebentar\\.\\.\\.");
+  if (prefix === 'start') {
+    const countries = await getAvailableCountries();
+    const countryButtons = countries.map(code => ({ text: `${getFlagEmoji(code)} ${code}`, callback_data: `country:${code}` }));
+    await sendOrEditMessage(chatId, "Selamat datang\\! Silakan pilih negara:", createInlineKeyboard(countryButtons, 4), messageId);
 
-          const { data, error } = await generateSubscriptionLink(query);
+  } else if (prefix === 'country') {
+    const countryCode = params[0];
+    const isps = await getIspsForCountry(countryCode);
+    const ispButtons = isps.map(isp => ({ text: isp, callback_data: `isp:${countryCode}:${isp.replace(/\s/g, '_')}` }));
+    await sendOrEditMessage(chatId, `*Negara:* ${getFlagEmoji(countryCode)} ${countryCode}\n\nSilakan pilih ISP:`, createInlineKeyboard(ispButtons, 2), messageId);
 
-          if (error) {
-              await sendMessage(chatId, error);
-          } else if (data) {
-              if (data.length > TELEGRAM_MESSAGE_LIMIT) {
-                  await sendDocument(chatId, data, "Hasil subscription Anda terlampir sebagai file karena terlalu panjang\\.", format);
-              } else {
-                  // Konten di dalam ``` tidak perlu di-escape untuk MarkdownV2
-                  await sendMessage(chatId, `\`\`\`\n${data}\n\`\`\``);
-              }
-          }
-        } else {
-          await sendMessage(chatId, "Maaf, saya tidak mengerti perintah itu\\. Coba gunakan \`/help\`\\.");
-        }
-      }
+  } else if (prefix === 'isp') {
+    const [countryCode, ispName] = params;
+    const protocolButtons = [
+        { text: 'VLESS TLS', callback_data: `proto:${countryCode}:${ispName}:vless:tls` },
+        { text: 'VLESS non-TLS', callback_data: `proto:${countryCode}:${ispName}:vless:ntls` },
+        { text: 'Trojan TLS', callback_data: `proto:${countryCode}:${ispName}:trojan:tls` },
+        { text: 'Trojan non-TLS', callback_data: `proto:${countryCode}:${ispName}:trojan:ntls` },
+    ];
+    await sendOrEditMessage(chatId, `*Negara:* ${getFlagEmoji(countryCode)} ${countryCode}\n*ISP:* ${ispName.replace(/_/g, ' ')}\n\nSilakan pilih jenis protokol:`, createInlineKeyboard(protocolButtons, 2), messageId);
+
+  } else if (prefix === 'proto') {
+    const [countryCode, ispName, protocol, security] = params;
+    await sendOrEditMessage(chatId, "Mohon tunggu, sedang membuat akun Anda\\.\\.\\.", {}, messageId);
+
+    const result = await generateAccountLink(countryCode, ispName, protocol, security);
+
+    if (result.error) {
+        await sendOrEditMessage(chatId, `❌ *Gagal* ❌\n${result.error}`, createInlineKeyboard([{ text: 'Coba Lagi', callback_data: `isp:${countryCode}:${ispName}` }], 1), messageId);
+    } else {
+        const finalMessage = `✅ *Akun Anda Berhasil Dibuat* ✅\n\nSilakan salin konfigurasi di bawah ini:`;
+        await sendOrEditMessage(chatId, finalMessage, createInlineKeyboard([], 1), messageId);
+        await sendOrEditMessage(chatId, `\`\`\`\n${result.data}\n\`\`\``, { disable_web_page_preview: true });
     }
-  } catch (error) {
-    console.error("Error handling update:", error);
   }
 
   return new Response("OK", { status: 200 });
@@ -148,21 +197,20 @@ async function handleUpdate(request) {
 
 export default {
   async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-
-    if (url.pathname === "/setup") {
-       if (!BOT_TOKEN || BOT_TOKEN === "YOUR_TELEGRAM_BOT_TOKEN") {
-            return new Response("Error: BOT_TOKEN belum diatur di dalam skrip.", { status: 400 });
-       }
+    if (new URL(request.url).pathname === "/setup") {
+       if (!BOT_TOKEN || BOT_TOKEN === "YOUR_TELEGRAM_BOT_TOKEN") return new Response("Error: BOT_TOKEN belum diatur.", { status: 400 });
       return setWebhook(request);
     }
 
-    if (request.method === "POST" && url.pathname === `/${BOT_TOKEN}`) {
-      return handleUpdate(request);
+    if (request.method === "POST" && new URL(request.url).pathname === `/${BOT_TOKEN}`) {
+      try {
+        return handleUpdate(request);
+      } catch (error) {
+        console.error("Error in handleUpdate:", error);
+        return new Response("Error processing update", { status: 500 });
+      }
     }
 
-    return new Response("This is the Nautica Telegram Bot Worker. It's alive!", {
-        headers: { "Content-Type": "text/plain" },
-    });
+    return new Response("This is the Nautica Interactive Telegram Bot Worker.");
   },
 };
